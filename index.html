@@ -34,8 +34,8 @@
 </head>
 <body>
 <main>
-  <p id="anzeige" aria-live="polite">Tippe oder sprich z. B. „Suche nach Hauptstraße 5 in Köln“</p>
-  <button id="knopf" type="button">Sprechen</button>
+  <p id="anzeige" aria-live="polite">Aktiviere Frodo einmal, dann höre ich auf das Aktivierungswort.</p>
+  <button id="knopf" type="button" aria-pressed="false">Frodo aktivieren</button>
   <p id="sprachhinweis" class="hinweis"></p>
   <form id="formular">
     <label for="befehl">Befehl eingeben</label>
@@ -54,28 +54,47 @@ const formular = document.getElementById('formular');
 const befehlEingabe = document.getElementById('befehl');
 const sprachhinweis = document.getElementById('sprachhinweis');
 const Spracherkennung = window.SpeechRecognition || window.webkitSpeechRecognition;
+const begruessung = 'Guten Tag! Wie kann ich dir helfen?';
+let erkennung;
+let assistentAktiv = false;
+let erkennungLaeuft = false;
+let modus = 'inaktiv';
+let neustartTimer;
 
-function antworten(text) {
+function antworten(text, danach) {
   anzeige.textContent = text;
   if ('speechSynthesis' in window && 'SpeechSynthesisUtterance' in window) {
     window.speechSynthesis.cancel();
     const stimme = new SpeechSynthesisUtterance(text);
     stimme.lang = 'de-DE';
+    if (danach) {
+      let fortgesetzt = false;
+      const fortsetzen = () => {
+        if (!fortgesetzt) {
+          fortgesetzt = true;
+          danach();
+        }
+      };
+      stimme.onend = fortsetzen;
+      stimme.onerror = fortsetzen;
+    }
     window.speechSynthesis.speak(stimme);
+  } else if (danach) {
+    danach();
   }
 }
 
-function oeffnen(url, text) {
-  antworten(text);
+function oeffnen(url, text, danach) {
+  antworten(text, danach);
   link.href = url;
   link.hidden = false;
   setTimeout(() => { window.location.href = url; }, 1500);
 }
 
-function ausfuehren(befehl) {
+function ausfuehren(befehl, danach) {
   const satz = befehl.trim().replace(/[.!?]+$/, '');
   if (!satz) {
-    antworten('Bitte gib zuerst einen Befehl ein.');
+    antworten('Bitte gib zuerst einen Befehl ein.', danach);
     befehlEingabe.focus();
     return;
   }
@@ -85,14 +104,14 @@ function ausfuehren(befehl) {
 
   if (route) {
     oeffnen('https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(route[1]),
-            'Route nach ' + route[1]);
+            'Route nach ' + route[1], danach);
   } else if (suche) {
     oeffnen('https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(suche[1]),
-            'Ich suche ' + suche[1]);
+            'Ich suche ' + suche[1], danach);
   } else if (/\b(?:öffne|oeffne)\s+(?:google\s+)?maps\b|\bmaps\b/i.test(satz)) {
-    oeffnen('https://www.google.com/maps', 'Ich öffne Google Maps');
+    oeffnen('https://www.google.com/maps', 'Ich öffne Google Maps', danach);
   } else {
-    antworten('Nicht verstanden: ' + befehl);
+    antworten('Nicht verstanden: ' + befehl, danach);
   }
 }
 
@@ -104,22 +123,63 @@ formular.addEventListener('submit', event => {
 
 if (!Spracherkennung) {
   knopf.disabled = true;
-  sprachhinweis.textContent = 'Spracheingabe wird hier nicht unterstützt. Nutze das Textfeld oder die Diktierfunktion deiner Tastatur.';
+  sprachhinweis.textContent = 'Dieser Browser unterstützt keine Spracheingabe. Nutze das Textfeld oder die Diktierfunktion deiner Tastatur.';
 } else if (window.isSecureContext === false) {
   knopf.disabled = true;
-  sprachhinweis.textContent = 'Spracheingabe benötigt eine sichere Verbindung (HTTPS). Nutze das Textfeld.';
+  sprachhinweis.textContent = 'Spracheingabe benötigt HTTPS oder localhost. Nutze das Textfeld.';
 } else {
-  const erkennung = new Spracherkennung();
+  sprachhinweis.textContent = 'Das Mikrofon bleibt aktiv, bis du „Frodo stoppen“ antippst.';
+  erkennung = new Spracherkennung();
   erkennung.lang = 'de-DE';
+  erkennung.continuous = true;
+  erkennung.interimResults = false;
+  erkennung.onstart = () => {
+    erkennungLaeuft = true;
+    if (!assistentAktiv) {
+      erkennung.stop();
+      return;
+    }
+    knopf.classList.add('aktiv');
+  };
   erkennung.onresult = event => {
-    const erkannterText = event.results?.[0]?.[0]?.transcript;
-    if (erkannterText) ausfuehren(erkannterText);
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      if (!event.results[i].isFinal) continue;
+      const erkannterText = event.results[i][0].transcript.trim();
+
+      if (modus === 'aktivierungswort' && /\bfrodo\b/i.test(erkannterText)) {
+        modus = 'spricht';
+        erkennung.stop();
+        antworten(begruessung, () => {
+          if (!assistentAktiv) return;
+          modus = 'befehl';
+          anzeige.textContent = 'Ich höre zu. Sag deinen Befehl.';
+          planeNeustart();
+        });
+        break;
+      }
+
+      if (modus === 'befehl') {
+        modus = 'spricht';
+        erkennung.stop();
+        ausfuehren(erkannterText, () => {
+          if (!assistentAktiv) return;
+          modus = 'aktivierungswort';
+          anzeige.textContent = 'Ich höre wieder auf „Frodo“…';
+          planeNeustart();
+        });
+        break;
+      }
+    }
   };
   erkennung.onerror = event => {
+    if (event.error === 'aborted') return;
+    if (event.error === 'no-speech') {
+      anzeige.textContent = modus === 'befehl' ? 'Ich höre zu. Sag deinen Befehl.' : 'Ich höre auf „Frodo“…';
+      return;
+    }
+
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
       anzeige.textContent = 'Mikrofonzugriff verweigert. Erlaube ihn in den Website-Berechtigungen des Browsers.';
-    } else if (event.error === 'no-speech') {
-      anzeige.textContent = 'Nichts erkannt. Tippe und sprich noch einmal.';
     } else if (event.error === 'audio-capture') {
       anzeige.textContent = 'Kein Mikrofon verfügbar. Prüfe in Ubuntu unter Einstellungen → Ton → Eingabe das Headset-Mikrofon.';
     } else if (event.error === 'network') {
@@ -129,27 +189,69 @@ if (!Spracherkennung) {
     } else {
       anzeige.textContent = 'Spracheingabe fehlgeschlagen (' + (event.error || 'unbekannter Fehler') + '). Du kannst den Befehl auch eintippen.';
     }
-  };
-  erkennung.onend = () => {
+    assistentAktiv = false;
+    modus = 'inaktiv';
     knopf.classList.remove('aktiv');
     knopf.setAttribute('aria-pressed', 'false');
-    knopf.disabled = false;
+    knopf.textContent = 'Frodo aktivieren';
   };
-  knopf.addEventListener('click', () => {
-    link.hidden = true;
-    anzeige.textContent = 'Ich höre zu …';
-    knopf.classList.add('aktiv');
-    knopf.setAttribute('aria-pressed', 'true');
-    knopf.disabled = true;
+  erkennung.onend = () => {
+    erkennungLaeuft = false;
+    if (assistentAktiv && modus !== 'spricht') {
+      planeNeustart();
+    } else if (!assistentAktiv) {
+      knopf.classList.remove('aktiv');
+    }
+  };
+
+  function planeNeustart() {
+    clearTimeout(neustartTimer);
+    if (assistentAktiv && modus !== 'spricht') {
+      neustartTimer = setTimeout(starteErkennung, 300);
+    }
+  }
+
+  function starteErkennung() {
+    if (!assistentAktiv || modus === 'spricht') return;
     try {
       erkennung.start();
     } catch (error) {
+      if (error.name === 'InvalidStateError') {
+        planeNeustart();
+        return;
+      }
+      assistentAktiv = false;
+      modus = 'inaktiv';
+      erkennungLaeuft = false;
       knopf.classList.remove('aktiv');
       knopf.setAttribute('aria-pressed', 'false');
-      knopf.disabled = false;
-      anzeige.textContent = 'Mikrofon konnte nicht gestartet werden. Bitte versuche es erneut oder tippe den Befehl ein.';
+      knopf.textContent = 'Frodo aktivieren';
+      anzeige.textContent = 'Mikrofon konnte nicht gestartet werden. Bitte prüfe die Berechtigung oder nutze die Texteingabe.';
       console.error('Spracherkennung konnte nicht gestartet werden:', error);
     }
+  }
+
+  knopf.addEventListener('click', () => {
+    if (assistentAktiv) {
+      assistentAktiv = false;
+      modus = 'inaktiv';
+      clearTimeout(neustartTimer);
+      window.speechSynthesis?.cancel();
+      if (erkennungLaeuft) erkennung.stop();
+      knopf.classList.remove('aktiv');
+      knopf.setAttribute('aria-pressed', 'false');
+      knopf.textContent = 'Frodo aktivieren';
+      anzeige.textContent = 'Frodo ist deaktiviert.';
+      return;
+    }
+
+    assistentAktiv = true;
+    modus = 'aktivierungswort';
+    link.hidden = true;
+    knopf.setAttribute('aria-pressed', 'true');
+    knopf.textContent = 'Frodo stoppen';
+    anzeige.textContent = 'Ich höre auf „Frodo“…';
+    starteErkennung();
   });
 }
 </script>

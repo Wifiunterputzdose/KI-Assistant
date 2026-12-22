@@ -4,10 +4,13 @@ Eine kleine Web-App aus einer einzelnen `index.html`, ohne Build-Tools oder API-
 
 ## Bedienung
 
-- **Sprechen:** startet die deutsche Spracheingabe, sofern der Browser sie unterstützt.
+- **Frodo aktivieren:** startet das dauerhafte Zuhören, sofern der Browser es unterstützt. Sage „Frodo“, warte auf die Begrüßung und sprich danach deinen Befehl.
+- **Frodo stoppen:** beendet das Zuhören. Die Seite muss geöffnet bleiben; nach einer Maps-Navigation verlässt sie die App.
 - **Befehl eingeben:** funktioniert auch ohne Browser-Spracherkennung.
 - Unterstützte Muster: „Suche nach …“, „Zeige mir …“, „Navigiere/Fahre/Route zu …“ und „Öffne Google Maps“.
 - Das Farbschema folgt automatisch der Hell-/Dunkelmodus-Einstellung des Geräts.
+
+Während Frodo aktiviert ist, bleibt die Spracherkennung eingeschaltet. Mikrofonzugriff und Internetverbindung sind nötig.
 
 ## Browser und Mikrofon
 
@@ -27,4 +30,4 @@ Dann `http://localhost:8000/` im Browser öffnen und den Mikrofonzugriff erlaube
 
 ## Tests
 
-Suche, Navigation, leere Eingabe und unbekannte Befehle wurden im integrierten Chromium-Browser geprüft. Die Spracheingabe mit einem echten Chrome-Browser und Mikrofon wurde hier nicht end-to-end getestet.
+Wake-Word-Ablauf, Suche, Navigation, leere Eingabe und unbekannte Befehle wurden im integrierten Chromium-Browser mit simulierten Spracherkennungsergebnissen geprüft. Ein End-to-End-Test mit echtem Chrome-Mikrofon steht noch aus.
