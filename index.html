@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#eef3f1">
+<title>Sprachassistent</title>
+<style>
+  :root { color-scheme: light dark; --bg:#eef3f1; --text:#132a2e; --knopf:#0b6e69; --feld:#fff; --linie:#71858a; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#10201f; --text:#e3efec; --knopf:#17827b; --feld:#1b302e; --linie:#a9bfbb; }
+  }
+  body { margin:0; min-height:100vh; display:flex; flex-direction:column; align-items:center;
+         justify-content:center; gap:20px; padding:24px; box-sizing:border-box;
+         background:var(--bg); color:var(--text); font:1.15rem/1.5 system-ui,sans-serif; text-align:center; }
+  main { width:min(100%, 34rem); display:flex; flex-direction:column; align-items:center; gap:20px; }
+  #anzeige { min-height:3.5em; margin:0; }
+  button, input { font:inherit; }
+  button { min-height:56px; padding:12px 24px; border:0; border-radius:14px; background:var(--knopf);
+           color:#fff; font-weight:650; cursor:pointer; touch-action:manipulation; }
+  button:focus-visible, input:focus-visible, a:focus-visible { outline:3px solid currentColor; outline-offset:4px; }
+  button:disabled { opacity:.65; cursor:default; }
+  #knopf { width:min(160px, 42vw); height:min(160px, 42vw); min-height:120px; padding:12px;
+           border-radius:50%; font-size:1.3rem; }
+  #knopf.aktiv { outline:8px solid #0b6e6959; }
+  form { width:100%; display:grid; gap:10px; text-align:left; }
+  label { font-weight:600; }
+  input { width:100%; min-height:56px; padding:12px 14px; box-sizing:border-box;
+          border:1px solid var(--linie); border-radius:12px; background:var(--feld); color:var(--text); }
+  form button { width:100%; }
+  #link { color:inherit; }
+  .hinweis { margin:0; font-size:.95rem; }
+</style>
+</head>
+<body>
+<main>
+  <p id="anzeige" aria-live="polite">Tippe oder sprich z. B. „Suche nach Hauptstraße 5 in Köln“</p>
+  <button id="knopf" type="button">Sprechen</button>
+  <p id="sprachhinweis" class="hinweis"></p>
+  <form id="formular">
+    <label for="befehl">Befehl eingeben</label>
+    <input id="befehl" name="befehl" type="text" autocomplete="off"
+           placeholder="z. B. Navigiere zur Hauptstraße 5 in Köln">
+    <button type="submit">Befehl ausführen</button>
+  </form>
+  <a id="link" hidden>In Google Maps öffnen</a>
+</main>
+
+<script>
+const anzeige = document.getElementById('anzeige');
+const knopf = document.getElementById('knopf');
+const link = document.getElementById('link');
+const formular = document.getElementById('formular');
+const befehlEingabe = document.getElementById('befehl');
+const sprachhinweis = document.getElementById('sprachhinweis');
+const Spracherkennung = window.SpeechRecognition || window.webkitSpeechRecognition;
+
+function antworten(text) {
+  anzeige.textContent = text;
+  if ('speechSynthesis' in window && 'SpeechSynthesisUtterance' in window) {
+    window.speechSynthesis.cancel();
+    const stimme = new SpeechSynthesisUtterance(text);
+    stimme.lang = 'de-DE';
+    window.speechSynthesis.speak(stimme);
+  }
+}
+
+function oeffnen(url, text) {
+  antworten(text);
+  link.href = url;
+  link.hidden = false;
+  setTimeout(() => { window.location.href = url; }, 1500);
+}
+
+function ausfuehren(befehl) {
+  const satz = befehl.trim().replace(/[.!?]+$/, '');
+  if (!satz) {
+    antworten('Bitte gib zuerst einen Befehl ein.');
+    befehlEingabe.focus();
+    return;
+  }
+
+  const route = satz.match(/(?:navigiere|fahre|route)\s+(?:zu|zur|zum|nach)\s+(.+)/i);
+  const suche = satz.match(/(?:suche(?:\s+nach)?|zeige mir)\s+(.+)/i);
+
+  if (route) {
+    oeffnen('https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(route[1]),
+            'Route nach ' + route[1]);
+  } else if (suche) {
+    oeffnen('https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(suche[1]),
+            'Ich suche ' + suche[1]);
+  } else if (/\b(?:öffne|oeffne)\s+(?:google\s+)?maps\b|\bmaps\b/i.test(satz)) {
+    oeffnen('https://www.google.com/maps', 'Ich öffne Google Maps');
+  } else {
+    antworten('Nicht verstanden: ' + befehl);
+  }
+}
+
+formular.addEventListener('submit', event => {
+  event.preventDefault();
+  link.hidden = true;
+  ausfuehren(befehlEingabe.value);
+});
+
+if (!Spracherkennung) {
+  knopf.disabled = true;
+  sprachhinweis.textContent = 'Spracheingabe wird hier nicht unterstützt. Nutze das Textfeld oder die Diktierfunktion deiner Tastatur.';
+} else if (window.isSecureContext === false) {
+  knopf.disabled = true;
+  sprachhinweis.textContent = 'Spracheingabe benötigt eine sichere Verbindung (HTTPS). Nutze das Textfeld.';
+} else {
+  const erkennung = new Spracherkennung();
+  erkennung.lang = 'de-DE';
+  erkennung.onresult = event => {
+    const erkannterText = event.results?.[0]?.[0]?.transcript;
+    if (erkannterText) ausfuehren(erkannterText);
+  };
+  erkennung.onerror = event => {
+    if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+      anzeige.textContent = 'Mikrofonzugriff verweigert. Erlaube ihn in den Website-Berechtigungen des Browsers.';
+    } else if (event.error === 'no-speech') {
+      anzeige.textContent = 'Nichts erkannt. Tippe und sprich noch einmal.';
+    } else if (event.error === 'audio-capture') {
+      anzeige.textContent = 'Kein Mikrofon verfügbar. Prüfe in Ubuntu unter Einstellungen → Ton → Eingabe das Headset-Mikrofon.';
+    } else if (event.error === 'network') {
+      anzeige.textContent = 'Der Spracherkennungsdienst ist nicht erreichbar. Prüfe die Internetverbindung und teste die Seite über HTTPS in Chrome oder Edge.';
+    } else if (event.error === 'language-not-supported') {
+      anzeige.textContent = 'Deutsch wird von der Spracherkennung dieses Browsers nicht unterstützt.';
+    } else {
+      anzeige.textContent = 'Spracheingabe fehlgeschlagen (' + (event.error || 'unbekannter Fehler') + '). Du kannst den Befehl auch eintippen.';
+    }
+  };
+  erkennung.onend = () => {
+    knopf.classList.remove('aktiv');
+    knopf.setAttribute('aria-pressed', 'false');
+    knopf.disabled = false;
+  };
+  knopf.addEventListener('click', () => {
+    link.hidden = true;
+    anzeige.textContent = 'Ich höre zu …';
+    knopf.classList.add('aktiv');
+    knopf.setAttribute('aria-pressed', 'true');
+    knopf.disabled = true;
+    try {
+      erkennung.start();
+    } catch (error) {
+      knopf.classList.remove('aktiv');
+      knopf.setAttribute('aria-pressed', 'false');
+      knopf.disabled = false;
+      anzeige.textContent = 'Mikrofon konnte nicht gestartet werden. Bitte versuche es erneut oder tippe den Befehl ein.';
+      console.error('Spracherkennung konnte nicht gestartet werden:', error);
+    }
+  });
+}
+</script>
+</body>
+</html>
