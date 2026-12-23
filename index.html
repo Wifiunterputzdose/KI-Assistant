@@ -40,14 +40,18 @@
   <form id="formular">
     <label for="befehl">Befehl eingeben</label>
     <input id="befehl" name="befehl" type="text" autocomplete="off"
-           placeholder="z. B. Navigiere zur Hauptstraße 5 in Köln oder Wie wird das Wetter heute?">
+           placeholder="z. B. Navigiere zur Hauptstraße 5 oder Hat Rewe heute um 14 Uhr geöffnet?">
     <button type="submit">Befehl ausführen</button>
   </form>
   <a id="link" hidden>In Google Maps öffnen</a>
   <p class="hinweis">
     Wetterdaten: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>.
     Ortsangabe: <a href="https://www.bigdatacloud.com/" target="_blank" rel="noopener noreferrer">BigDataCloud</a>.
-    Bei Wetteranfragen werden Standortkoordinaten an diese Dienste oder ein genannter Ort an Open-Meteo gesendet.
+    Öffnungszeiten: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
+    über die <a href="https://overpass-api.de/" target="_blank" rel="noopener noreferrer">Overpass API</a>;
+    ausgewertet mit <a href="https://github.com/opening-hours/opening_hours.js" target="_blank" rel="noopener noreferrer">opening_hours.js</a>.
+    Wetteranfragen senden Standortkoordinaten an Open-Meteo und BigDataCloud, Ortsnamen zur Suche an Open-Meteo.
+    Öffnungszeitenanfragen senden Geschäftsname und Koordinaten an Overpass; für den Gerätestandort gehen Koordinaten auch an BigDataCloud, Ortsnamen an Open-Meteo.
   </p>
 </main>
 
@@ -67,6 +71,7 @@ let modus = 'inaktiv';
 let neustartTimer;
 let navigationTimer;
 let erkannterBefehl = '';
+let openingHoursLibraryPromise;
 
 window.addEventListener('pagehide', () => {
   clearTimeout(navigationTimer);
@@ -143,6 +148,346 @@ async function ortSuchen(name) {
     throw new Error('Ortssuche lieferte keine gültigen Koordinaten');
   }
   return ergebnis;
+}
+
+function parseOeffnungszeitenFrage(satz) {
+  const zeitTreffer = satz.match(/\bum\s+(?:die\s+uhrzeit\s+)?([01]?\d|2[0-3])(?::([0-5]\d))?\s*(?:uhr)?\b/i);
+  const dauerAbfrage = /\b(?:wie lange|bis wann)\b/i.test(satz);
+  let betreff = zeitTreffer ? satz.replace(zeitTreffer[0], ' ') : satz;
+  betreff = betreff
+    .replace(/^(?:kannst du mir sagen|sag mir|bitte)\s*,?\s*/i, '')
+    .replace(/^(?:wie lange|bis wann)\s+/i, '')
+    .replace(/^(?:ob)\s+/i, '')
+    .replace(/^(?:hat|haben|ist|sind|wird)\s+/i, '');
+
+  let geschaeftUndOrt = betreff
+    .replace(/\b(?:heute|geöffnet|geoeffnet|offen|auf|hat|haben)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const ortTreffer = geschaeftUndOrt.match(/\s+in\s+(.+)$/i);
+  const ort = ortTreffer?.[1].replace(/[,.!?]+$/, '').trim();
+  if (ortTreffer) {
+    geschaeftUndOrt = geschaeftUndOrt.slice(0, ortTreffer.index).trim();
+  }
+
+  geschaeftUndOrt = geschaeftUndOrt
+    .replace(/^(?:(?:der|die|das|den|dem|ein|eine|einen)\s+)?(?:laden|geschäft|geschaeft|restaurant|café|cafe|supermarkt|discounter|apotheke|bäckerei|baeckerei|bäcker|baecker|friseur|hotel|kneipe|bar)\b[\s,:;-]*/i, '')
+    .replace(/^(?:der|die|das|den|dem|ein|eine|einen)\s+/i, '')
+    .replace(/[,.!?]+$/, '')
+    .trim();
+
+  if (/\b(?:etc|etcetera|usw)\b/i.test(geschaeftUndOrt)) {
+    geschaeftUndOrt = '';
+  }
+
+  return {
+    geschaeft: geschaeftUndOrt,
+    ort,
+    stunde: zeitTreffer ? Number(zeitTreffer[1]) : undefined,
+    minute: zeitTreffer?.[2] ? Number(zeitTreffer[2]) : 0,
+    dauerAbfrage
+  };
+}
+
+function ladeSkript(url, integrity) {
+  return new Promise((resolve, reject) => {
+    const skript = document.createElement('script');
+    skript.src = url;
+    skript.integrity = integrity;
+    skript.crossOrigin = 'anonymous';
+    skript.onload = resolve;
+    skript.onerror = () => reject(new Error('Ein benötigtes Skript konnte nicht geladen werden: ' + url));
+    document.head.appendChild(skript);
+  });
+}
+
+function ladeOeffnungszeitenBibliothek() {
+  if (typeof window.opening_hours === 'function') return Promise.resolve();
+  if (!openingHoursLibraryPromise) {
+    openingHoursLibraryPromise = Promise.all([
+      window.SunCalc ? Promise.resolve() : ladeSkript(
+        'https://cdn.jsdelivr.net/npm/suncalc@1.9.0/suncalc.js',
+        'sha256-W/5BJ8uRt0NilRNdSR4tir7MrLyMTUUPswdxGDseJNI='
+      ),
+      window.i18next ? Promise.resolve() : ladeSkript(
+        'https://cdn.jsdelivr.net/npm/i18next@24.2.3/dist/umd/i18next.min.js',
+        'sha256-23R+D966pRldnlCAkvNzrFqMEz6DoUhbHL7Ucci79YI='
+      )
+    ]).then(() => ladeSkript(
+      'https://cdn.jsdelivr.net/npm/opening_hours@3.9.0/build/opening_hours.js',
+      'sha256-o5jI4yx84RB3VLcBQyV26SX8Or0siw2OqSCA4ibT3sY='
+    )).then(() => {
+      if (typeof window.opening_hours !== 'function') {
+        throw new Error('Der Öffnungszeiten-Parser wurde nicht initialisiert');
+      }
+    }).catch(error => {
+      openingHoursLibraryPromise = undefined;
+      throw error;
+    });
+  }
+  return openingHoursLibraryPromise;
+}
+
+function entfernungMeter(lat1, lon1, lat2, lon2) {
+  const rad = wert => wert * Math.PI / 180;
+  const dLat = rad(lat2 - lat1);
+  const dLon = rad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 6371000 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function normalisiereSuchtext(text) {
+  return text.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLocaleLowerCase('de-DE').trim();
+}
+
+function escapeOverpassRegex(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    .replace(/"/g, '\\"');
+}
+
+async function oeffnungszeitenStandort(ort) {
+  if (ort) {
+    const gefunden = await ortSuchen(ort);
+    return {
+      latitude: gefunden.latitude,
+      longitude: gefunden.longitude,
+      label: gefunden.name,
+      countryCode: gefunden.country_code,
+      state: gefunden.admin1
+    };
+  }
+
+  if (!navigator.geolocation) {
+    const error = new Error('Der Browser unterstützt keine Standortbestimmung');
+    error.code = 'location-required';
+    throw error;
+  }
+
+  const position = await aktuellePosition();
+  const url = new URL('https://api.bigdatacloud.net/data/reverse-geocode-client');
+  url.search = new URLSearchParams({
+    latitude: String(position.coords.latitude),
+    longitude: String(position.coords.longitude),
+    localityLanguage: 'de'
+  });
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error('Der Standort konnte keiner Region zugeordnet werden (HTTP ' + response.status + ')');
+  }
+  const daten = await response.json();
+  return {
+    latitude: position.coords.latitude,
+    longitude: position.coords.longitude,
+    label: daten.city || daten.locality || 'deiner Nähe',
+    countryCode: daten.countryCode,
+    state: daten.principalSubdivision
+  };
+}
+
+async function sucheOsmGeschaefte(name, standort) {
+  const suchRegex = escapeOverpassRegex(name);
+  const radius = 25000;
+  const filter = `nwr(around:${radius},${standort.latitude},${standort.longitude})`;
+  const filterAusdruecke = ['name', 'brand', 'operator']
+    .map(tag => `${filter}["${tag}"~"${suchRegex}",i];`)
+    .join('\n');
+  const query = `[out:json][timeout:20];\n(\n${filterAusdruecke}\n);\nout center tags;`;
+  const url = new URL('https://overpass-api.de/api/interpreter');
+  url.search = new URLSearchParams({ data: query });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) {
+      throw new Error('Overpass antwortete mit HTTP ' + response.status);
+    }
+    const daten = await response.json();
+    if (daten.remark) {
+      throw new Error('Overpass meldete: ' + daten.remark);
+    }
+    return Array.isArray(daten.elements) ? daten.elements : [];
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function osmKoordinaten(element) {
+  const position = element.center || element;
+  return Number.isFinite(position.lat) && Number.isFinite(position.lon) ? position : undefined;
+}
+
+function osmAdressHinweis(element) {
+  const tags = element.tags || {};
+  const volleAdresse = tags['addr:full'];
+  if (volleAdresse) return ' Die Adresse des gefundenen Standorts ist ' + volleAdresse + '.';
+
+  const strasse = tags['addr:street'] || tags['addr:place'];
+  const hausnummer = tags['addr:housenumber'];
+  const ort = tags['addr:city'] || tags['addr:town'] || tags['addr:village'] || tags['addr:suburb'];
+  const ortszeile = [tags['addr:postcode'], ort].filter(Boolean).join(' ');
+  const adresse = [
+    [strasse, hausnummer].filter(Boolean).join(' '),
+    ortszeile
+  ].filter(Boolean).join(', ');
+  return adresse
+    ? ' Die Adresse des gefundenen Standorts ist ' + adresse + '.'
+    : ' Eine Adresse ist für diesen Eintrag in OpenStreetMap nicht hinterlegt.';
+}
+
+function passendeOsmGeschaefte(elemente, name, standort) {
+  const suchname = normalisiereSuchtext(name);
+  const betriebTags = ['shop', 'amenity', 'office', 'craft', 'leisure', 'tourism', 'healthcare'];
+  const elementeNachId = new Map(elemente.map(element => [`${element.type}/${element.id}`, element]));
+  return [...elementeNachId.values()]
+    .filter(element => {
+      const tags = element.tags || {};
+      const namen = [tags.name, tags.brand, tags.operator].filter(Boolean);
+      return betriebTags.some(tag => tags[tag]) &&
+        namen.some(wert => normalisiereSuchtext(wert).includes(suchname));
+    })
+    .map(element => {
+      const koordinaten = osmKoordinaten(element);
+      return koordinaten ? {
+        element,
+        distanz: entfernungMeter(
+          standort.latitude,
+          standort.longitude,
+          koordinaten.lat,
+          koordinaten.lon
+        )
+      } : undefined;
+    })
+    .filter(Boolean)
+    .sort((a, b) => a.distanz - b.distanz);
+}
+
+function oeffnungszeitZieldatum(stunde, minute) {
+  const datum = new Date();
+  if (stunde !== undefined) datum.setHours(stunde, minute, 0, 0);
+  return datum;
+}
+
+async function pruefeOeffnungszeiten(anfrage, danach) {
+  const zeitText = anfrage.stunde === undefined
+    ? 'jetzt'
+    : 'heute um ' + anfrage.stunde + (anfrage.minute ? ':' + String(anfrage.minute).padStart(2, '0') : '') + ' Uhr';
+  anzeige.textContent = 'Ich suche die Öffnungszeiten von ' + anfrage.geschaeft + '…';
+  try {
+    const standort = await oeffnungszeitenStandort(anfrage.ort);
+    const elemente = await sucheOsmGeschaefte(anfrage.geschaeft, standort);
+    const geschaefte = passendeOsmGeschaefte(elemente, anfrage.geschaeft, standort);
+    if (!geschaefte.length) {
+      const suchtext = anfrage.geschaeft + (anfrage.ort ? ' ' + anfrage.ort : '');
+      const text = 'Ich finde ' + anfrage.geschaeft + ' in OpenStreetMap nicht in ' +
+        (anfrage.ort ? anfrage.ort : 'deiner Nähe') + '. Prüfe den Namen oder nenne einen genaueren Ort.';
+      oeffnen('https://www.openstreetmap.org/search?query=' + encodeURIComponent(suchtext),
+              text, danach, 'Auf OpenStreetMap suchen', false);
+      return;
+    }
+
+    const eintraegeMitZeiten = geschaefte.filter(treffer => typeof treffer.element.tags.opening_hours === 'string');
+    const naechster = geschaefte[0].element;
+    if (!eintraegeMitZeiten.length) {
+      const name = naechster.tags.name || naechster.tags.brand || anfrage.geschaeft;
+      oeffnen('https://www.openstreetmap.org/' + naechster.type + '/' + naechster.id,
+              'Ich habe ' + name + ' gefunden, aber in OpenStreetMap sind dafür keine Öffnungszeiten hinterlegt.' +
+                osmAdressHinweis(naechster),
+              danach, 'Eintrag auf OpenStreetMap öffnen', false);
+      return;
+    }
+
+    await ladeOeffnungszeitenBibliothek();
+    const zieldatum = oeffnungszeitZieldatum(anfrage.stunde, anfrage.minute);
+    const hoursStandort = standort.countryCode && standort.state
+      ? {
+          lat: standort.latitude,
+          lon: standort.longitude,
+          address: {
+            country_code: standort.countryCode.toLowerCase(),
+            state: standort.state
+          }
+        }
+      : null;
+    let auswertung;
+    for (const treffer of eintraegeMitZeiten) {
+      try {
+        const oeffnungszeiten = new window.opening_hours(
+          treffer.element.tags.opening_hours,
+          hoursStandort,
+          { tag_key: 'opening_hours', locale: 'de' }
+        );
+        auswertung = {
+          element: treffer.element,
+          oeffnungszeiten,
+          unbekannt: oeffnungszeiten.getUnknown(zieldatum),
+          geoeffnet: oeffnungszeiten.getState(zieldatum)
+        };
+        break;
+      } catch (error) {
+        console.warn('Öffnungszeiten-Eintrag konnte nicht ausgewertet werden:', error);
+      }
+    }
+
+    if (!auswertung) {
+      const text = 'Die eingetragenen Öffnungszeiten von ' + anfrage.geschaeft +
+        ' lassen sich nicht zuverlässig auswerten.';
+      antworten(text, danach);
+      return;
+    }
+
+    const eintrag = auswertung.element;
+    const name = eintrag.tags.name || eintrag.tags.brand || anfrage.geschaeft;
+    let text;
+    if (anfrage.dauerAbfrage) {
+      const tagesbeginn = new Date();
+      tagesbeginn.setHours(0, 0, 0, 0);
+      const tagesende = new Date(tagesbeginn);
+      tagesende.setDate(tagesende.getDate() + 1);
+      const intervalle = auswertung.oeffnungszeiten.getOpenIntervals(tagesbeginn, tagesende);
+      const unklareIntervalle = intervalle.filter(([, , unbekannt]) => unbekannt);
+      const bekannteIntervalle = intervalle.filter(([, , unbekannt]) => !unbekannt);
+      const formatiereZeit = datum => {
+        if (datum.getTime() === tagesende.getTime()) return '24:00';
+        return String(datum.getHours()).padStart(2, '0') + ':' +
+          String(datum.getMinutes()).padStart(2, '0');
+      };
+      if (unklareIntervalle.length) {
+        text = 'Die Öffnungszeiten von ' + name + ' sind heute laut OpenStreetMap teilweise unklar eingetragen.';
+        if (bekannteIntervalle.length) {
+          text += ' Sicher eingetragen ist: ' + bekannteIntervalle
+            .map(([von, bis]) => formatiereZeit(von) + ' bis ' + formatiereZeit(bis || tagesende) + ' Uhr')
+            .join(' und ') + '.';
+        }
+      } else if (bekannteIntervalle.length) {
+        text = name + ' hat heute laut OpenStreetMap ' + bekannteIntervalle
+          .map(([von, bis]) => formatiereZeit(von) + ' bis ' + formatiereZeit(bis || tagesende) + ' Uhr')
+          .join(' und ') + ' geöffnet.';
+      } else {
+        text = name + ' hat heute laut OpenStreetMap geschlossen.';
+      }
+    } else if (auswertung.unbekannt) {
+      text = 'Die Öffnungszeit von ' + name + ' ist für ' + zeitText +
+        ' in OpenStreetMap als unklar eingetragen.';
+    } else if (auswertung.geoeffnet) {
+      text = 'Ja, laut OpenStreetMap ist ' + name + ' ' + zeitText + ' geöffnet.';
+    } else {
+      text = 'Nein, laut OpenStreetMap ist ' + name + ' ' + zeitText + ' geschlossen.';
+    }
+    text += osmAdressHinweis(eintrag);
+    oeffnen('https://www.openstreetmap.org/' + eintrag.type + '/' + eintrag.id,
+            text, danach, 'Eintrag auf OpenStreetMap öffnen', false);
+  } catch (error) {
+    console.error('Öffnungszeiten konnten nicht ermittelt werden:', error);
+    const text = error.code === 'location-not-found'
+      ? 'Ich konnte den genannten Ort ' + anfrage.ort + ' nicht finden.'
+      : error.code === 1
+        ? 'Standortzugriff verweigert. Erlaube den Standortzugriff oder nenne einen Ort im Befehl.'
+        : error.code === 'location-required'
+          ? 'Nenne einen Ort im Befehl, damit ich nach dem Geschäft suchen kann.'
+          : 'Die Öffnungszeiten-Suche ist fehlgeschlagen. Prüfe Internetverbindung und Standortberechtigung und versuche es erneut.';
+    antworten(text, danach);
+  }
 }
 
 function beschreibeWetter(code) {
@@ -332,9 +677,19 @@ function ausfuehren(befehl, danach) {
 
   const route = satz.match(/(?:navigiere|fahre|route)\s+(?:zu|zur|zum|nach)\s+(.+)/i);
   const suche = satz.match(/(?:suche(?:\s+nach)?|zeige mir)\s+(.+)/i);
+  const oeffnungszeitenFrage =
+    /\b(?:geöffnet|geoeffnet|öffnungszeit|oeffnungszeit|offen)\b/i.test(satz) ||
+    /\b(?:hat|haben|ist|sind)\b.*\bauf\b/i.test(satz);
 
-  const regenFrage = /\b(regnen|regnet|regen)\b/i.test(satz);
-  if (/\b(wetter|wettervorhersage|vorhersage|regnen|regnet|regen)\b/i.test(satz)) {
+  if (oeffnungszeitenFrage) {
+    const anfrage = parseOeffnungszeitenFrage(satz);
+    if (!anfrage.geschaeft) {
+      antworten('Bitte nenne den Namen des Geschäfts, zum Beispiel: „Hat Rewe heute um 14 Uhr geöffnet?“', danach);
+      return;
+    }
+    pruefeOeffnungszeiten(anfrage, danach);
+  } else if (/\b(wetter|wettervorhersage|vorhersage|regnen|regnet|regen)\b/i.test(satz)) {
+    const regenFrage = /\b(regnen|regnet|regen)\b/i.test(satz);
     const zeitTreffer = satz.match(/\bum\s+([01]?\d|2[0-3])(?::\d{2})?\s*(?:uhr)?\b/i);
     const uhrzeit = zeitTreffer ? Number(zeitTreffer[1]) : undefined;
     const wetterSatz = zeitTreffer ? satz.replace(zeitTreffer[0], ' ') : satz;
