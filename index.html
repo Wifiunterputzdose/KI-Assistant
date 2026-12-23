@@ -34,16 +34,21 @@
 </head>
 <body>
 <main>
-  <p id="anzeige" aria-live="polite">Aktiviere Frodo einmal, dann höre ich auf das Aktivierungswort.</p>
-  <button id="knopf" type="button" aria-pressed="false">Frodo aktivieren</button>
+  <p id="anzeige" aria-live="polite">Ich starte die Spracheingabe und warte auf „Alexa“.</p>
+  <button id="knopf" type="button" aria-pressed="false">Alexa aktivieren</button>
   <p id="sprachhinweis" class="hinweis"></p>
   <form id="formular">
     <label for="befehl">Befehl eingeben</label>
     <input id="befehl" name="befehl" type="text" autocomplete="off"
-           placeholder="z. B. Navigiere zur Hauptstraße 5 in Köln">
+           placeholder="z. B. Navigiere zur Hauptstraße 5 in Köln oder Wie wird das Wetter heute?">
     <button type="submit">Befehl ausführen</button>
   </form>
   <a id="link" hidden>In Google Maps öffnen</a>
+  <p class="hinweis">
+    Wetterdaten: <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>.
+    Ortsangabe: <a href="https://www.bigdatacloud.com/" target="_blank" rel="noopener noreferrer">BigDataCloud</a>.
+    Bei Wetteranfragen werden Standortkoordinaten an diese Dienste oder ein genannter Ort an Open-Meteo gesendet.
+  </p>
 </main>
 
 <script>
@@ -60,6 +65,13 @@ let assistentAktiv = false;
 let erkennungLaeuft = false;
 let modus = 'inaktiv';
 let neustartTimer;
+let navigationTimer;
+let erkannterBefehl = '';
+
+window.addEventListener('pagehide', () => {
+  clearTimeout(navigationTimer);
+  navigationTimer = undefined;
+});
 
 function antworten(text, danach) {
   anzeige.textContent = text;
@@ -84,15 +96,234 @@ function antworten(text, danach) {
   }
 }
 
-function oeffnen(url, text, danach) {
-  antworten(text, danach);
+function oeffnen(url, text, danach, linkText = 'In Google Maps öffnen', automatischOeffnen = true) {
   link.href = url;
+  link.textContent = linkText;
   link.hidden = false;
-  setTimeout(() => { window.location.href = url; }, 1500);
+  antworten(text, () => {
+    if (danach) danach();
+    if (!automatischOeffnen) return;
+    clearTimeout(navigationTimer);
+    navigationTimer = setTimeout(() => {
+      navigationTimer = undefined;
+      window.location.href = url;
+    }, 1500);
+  });
+}
+
+function aktuellePosition() {
+  return new Promise((resolve, reject) => {
+    navigator.geolocation.getCurrentPosition(resolve, reject, {
+      enableHighAccuracy: false,
+      maximumAge: 600000,
+      timeout: 10000
+    });
+  });
+}
+
+async function ortSuchen(name) {
+  const url = new URL('https://geocoding-api.open-meteo.com/v1/search');
+  url.search = new URLSearchParams({
+    name,
+    count: '1',
+    language: 'de',
+    format: 'json'
+  });
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error('Ortssuche antwortete mit HTTP ' + response.status);
+  }
+  const ergebnis = (await response.json()).results?.[0];
+  if (!ergebnis) {
+    const error = new Error('Ort nicht gefunden: ' + name);
+    error.code = 'location-not-found';
+    throw error;
+  }
+  if (!Number.isFinite(ergebnis.latitude) || !Number.isFinite(ergebnis.longitude)) {
+    throw new Error('Ortssuche lieferte keine gültigen Koordinaten');
+  }
+  return ergebnis;
+}
+
+function beschreibeWetter(code) {
+  const beschreibungen = {
+    0: 'klar und sonnig',
+    1: 'überwiegend sonnig',
+    2: 'teils sonnig und wolkig',
+    3: 'bedeckt',
+    45: 'neblig',
+    48: 'neblig mit Reifablagerungen',
+    51: 'leichter Nieselregen',
+    53: 'mäßiger Nieselregen',
+    55: 'starker Nieselregen',
+    56: 'leichter gefrierender Nieselregen',
+    57: 'starker gefrierender Nieselregen',
+    61: 'leichter Regen',
+    63: 'mäßiger Regen',
+    65: 'starker Regen',
+    66: 'leichter gefrierender Regen',
+    67: 'starker gefrierender Regen',
+    71: 'leichter Schneefall',
+    73: 'mäßiger Schneefall',
+    75: 'starker Schneefall',
+    77: 'Schneegriesel',
+    80: 'leichte Regenschauer',
+    81: 'mäßige Regenschauer',
+    82: 'starke Regenschauer',
+    85: 'leichte Schneeschauer',
+    86: 'starke Schneeschauer',
+    95: 'Gewitter',
+    96: 'Gewitter mit leichtem Hagel',
+    99: 'Gewitter mit starkem Hagel'
+  };
+  return beschreibungen[code];
+}
+
+function erwartetRegen(code) {
+  return [51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 80, 81, 82, 95, 96, 99].includes(code);
+}
+
+async function wetterHeute(gesuchterOrt, uhrzeit, danach, regenFrage) {
+  try {
+    let latitude;
+    let longitude;
+    let ort = 'an deinem aktuellen Standort';
+    let wetterUrl = 'https://www.wetter.com/';
+    let ortHinweis = '';
+
+    if (gesuchterOrt) {
+      anzeige.textContent = 'Ich suche die Wettervorhersage für ' + gesuchterOrt + '…';
+      const ortsdaten = await ortSuchen(gesuchterOrt);
+      latitude = ortsdaten.latitude;
+      longitude = ortsdaten.longitude;
+      ort = 'in ' + ortsdaten.name;
+      wetterUrl = 'https://www.wetter.com/suche/?search=' + encodeURIComponent(ortsdaten.name);
+    } else {
+      if (!navigator.geolocation) {
+        antworten('Dieser Browser unterstützt keine Standortbestimmung. Die Wettervorhersage ist deshalb nicht verfügbar.', danach);
+        return;
+      }
+      anzeige.textContent = 'Ich ermittle deinen Standort und rufe die Wettervorhersage ab…';
+      const position = await aktuellePosition();
+      ({ latitude, longitude } = position.coords);
+    }
+
+    const forecastUrl = new URL('https://api.open-meteo.com/v1/forecast');
+    forecastUrl.search = new URLSearchParams({
+      latitude: String(latitude),
+      longitude: String(longitude),
+      daily: 'weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max',
+      hourly: 'temperature_2m,weather_code,precipitation_probability',
+      timezone: 'auto',
+      forecast_days: '1'
+    });
+    const forecastResponse = await fetch(forecastUrl);
+    if (!forecastResponse.ok) {
+      throw new Error('Wetterdienst antwortete mit HTTP ' + forecastResponse.status);
+    }
+
+    const forecast = await forecastResponse.json();
+    const daily = forecast.daily;
+
+    if (!gesuchterOrt) {
+      try {
+        const ortUrl = new URL('https://api.bigdatacloud.net/data/reverse-geocode-client');
+        ortUrl.search = new URLSearchParams({
+          latitude: String(latitude),
+          longitude: String(longitude),
+          localityLanguage: 'de'
+        });
+        const ortResponse = await fetch(ortUrl);
+        if (!ortResponse.ok) {
+          throw new Error('Ortsdienst antwortete mit HTTP ' + ortResponse.status);
+        }
+        const ortDaten = await ortResponse.json();
+        const stadt = ortDaten.city || ortDaten.locality || ortDaten.principalSubdivision;
+        if (!stadt) {
+          throw new Error('Ortsdienst lieferte keinen Stadtnamen');
+        }
+        ort = 'in ' + stadt;
+        wetterUrl = 'https://www.wetter.com/suche/?search=' + encodeURIComponent(stadt);
+      } catch (error) {
+        console.error('Ort für wetter.com konnte nicht ermittelt werden:', error);
+        ortHinweis = ' Ich konnte den Ort auf wetter.com nicht bestimmen und öffne dessen Startseite.';
+      }
+    }
+
+    let text;
+    if (uhrzeit !== undefined) {
+      const stunden = forecast.hourly;
+      const index = stunden?.time?.findIndex(zeit => Number(zeit.match(/T(\d{2}):/)?.[1]) === uhrzeit) ?? -1;
+      const temperatur = stunden?.temperature_2m?.[index];
+      const code = stunden?.weather_code?.[index];
+      const wetterText = beschreibeWetter(code);
+      const regenChance = stunden?.precipitation_probability?.[index];
+      if (index < 0 || !wetterText || !Number.isFinite(temperatur)) {
+        const error = new Error('Keine Stundenprognose für ' + uhrzeit + ' Uhr verfügbar');
+        error.code = 'hour-not-found';
+        throw error;
+      }
+      if (regenFrage) {
+        const regenAntwort = erwartetRegen(code)
+          ? 'Ja, um ' + uhrzeit + ' Uhr ' + ort + ' wird voraussichtlich Regen erwartet.'
+          : 'Nein, um ' + uhrzeit + ' Uhr ' + ort + ' wird kein Regen erwartet.';
+        const regenText = Number.isFinite(regenChance)
+          ? ' Die Niederschlagswahrscheinlichkeit liegt bei ' + Math.round(regenChance) + ' Prozent.'
+          : '';
+        text = regenAntwort + regenText + ortHinweis;
+      } else {
+        const regenText = Number.isFinite(regenChance)
+          ? ' Die Regenwahrscheinlichkeit beträgt ' + Math.round(regenChance) + ' Prozent.'
+          : '';
+        text = 'Heute um ' + uhrzeit + ' Uhr ' + ort + ': ' + wetterText + '. Die Temperatur liegt bei ' +
+          Math.round(temperatur) + ' Grad.' + regenText + ortHinweis;
+      }
+    } else {
+      const code = daily?.weather_code?.[0];
+      const maximum = daily?.temperature_2m_max?.[0];
+      const minimum = daily?.temperature_2m_min?.[0];
+      const regenChance = daily?.precipitation_probability_max?.[0];
+      const wetterText = beschreibeWetter(code);
+      if (!wetterText || (!regenFrage && (!Number.isFinite(maximum) || !Number.isFinite(minimum)))) {
+        throw new Error('Wetterdienst lieferte unvollständige Tagesdaten');
+      }
+      if (regenFrage) {
+        const regenAntwort = erwartetRegen(code)
+          ? 'Ja, heute ' + ort + ' wird voraussichtlich Regen erwartet.'
+          : 'Nein, heute ' + ort + ' wird kein Regen erwartet.';
+        const regenText = Number.isFinite(regenChance)
+          ? ' Die Niederschlagswahrscheinlichkeit liegt bei bis zu ' + Math.round(regenChance) + ' Prozent.'
+          : '';
+        text = regenAntwort + regenText + ortHinweis;
+      } else {
+        const regenText = Number.isFinite(regenChance)
+          ? ' Die Regenwahrscheinlichkeit beträgt bis zu ' + Math.round(regenChance) + ' Prozent.'
+          : '';
+        text = 'Heute ' + ort + ': ' + wetterText + '. Die Temperatur liegt zwischen ' +
+          Math.round(minimum) + ' und ' + Math.round(maximum) + ' Grad.' + regenText + ortHinweis;
+      }
+    }
+    oeffnen(wetterUrl, text, danach, 'Wetter auf wetter.com öffnen', false);
+  } catch (error) {
+    console.error('Wettervorhersage konnte nicht abgerufen werden:', error);
+    const text = error.code === 'location-not-found'
+      ? 'Ich konnte den Ort ' + gesuchterOrt + ' nicht finden. Bitte versuche es mit einem nahegelegenen größeren Ort.'
+      : error.code === 'hour-not-found'
+        ? 'Für heute um ' + uhrzeit + ' Uhr liegen keine Wetterdaten vor.'
+        : error.code === 1
+          ? 'Standortzugriff verweigert. Erlaube den Standortzugriff in Chrome, um das Wetter für deinen aktuellen Ort abzurufen.'
+          : error.code === 2
+            ? 'Dein Standort konnte nicht ermittelt werden. Prüfe die Standortdienste des Geräts.'
+            : error.code === 3
+              ? 'Die Standortbestimmung hat zu lange gedauert. Bitte versuche es erneut.'
+              : 'Die Wettervorhersage konnte nicht abgerufen werden. Prüfe die Internetverbindung und versuche es erneut.';
+    anzeige.textContent = text;
+    antworten(text, danach);
+  }
 }
 
 function ausfuehren(befehl, danach) {
-  const satz = befehl.trim().replace(/[.!?]+$/, '');
+  const satz = befehl.trim().replace(/\bwette\s+rin\b/gi, 'Wetter in').replace(/[.!?]+$/, '');
   if (!satz) {
     antworten('Bitte gib zuerst einen Befehl ein.', danach);
     befehlEingabe.focus();
@@ -102,7 +333,17 @@ function ausfuehren(befehl, danach) {
   const route = satz.match(/(?:navigiere|fahre|route)\s+(?:zu|zur|zum|nach)\s+(.+)/i);
   const suche = satz.match(/(?:suche(?:\s+nach)?|zeige mir)\s+(.+)/i);
 
-  if (route) {
+  const regenFrage = /\b(regnen|regnet|regen)\b/i.test(satz);
+  if (/\b(wetter|wettervorhersage|vorhersage|regnen|regnet|regen)\b/i.test(satz)) {
+    const zeitTreffer = satz.match(/\bum\s+([01]?\d|2[0-3])(?::\d{2})?\s*(?:uhr)?\b/i);
+    const uhrzeit = zeitTreffer ? Number(zeitTreffer[1]) : undefined;
+    const wetterSatz = zeitTreffer ? satz.replace(zeitTreffer[0], ' ') : satz;
+    const ort = wetterSatz.match(/\b(?:in|für|fuer)\s+(.+)$/i)?.[1]
+      .replace(/\s+\b(?:wird es|regnet es|regnen|regnet|regen)\b.*$/i, '')
+      .replace(/\s+heute$/i, '')
+      .trim();
+    wetterHeute(ort, uhrzeit, danach, regenFrage);
+  } else if (route) {
     oeffnen('https://www.google.com/maps/dir/?api=1&destination=' + encodeURIComponent(route[1]),
             'Route nach ' + route[1], danach);
   } else if (suche) {
@@ -128,7 +369,7 @@ if (!Spracherkennung) {
   knopf.disabled = true;
   sprachhinweis.textContent = 'Spracheingabe benötigt HTTPS oder localhost. Nutze das Textfeld.';
 } else {
-  sprachhinweis.textContent = 'Das Mikrofon bleibt aktiv, bis du „Frodo stoppen“ antippst.';
+  sprachhinweis.textContent = 'Der Start erfolgt automatisch. Das Mikrofon bleibt aktiv, bis du „Alexa stoppen“ antippst.';
   erkennung = new Spracherkennung();
   erkennung.lang = 'de-DE';
   erkennung.continuous = true;
@@ -140,13 +381,20 @@ if (!Spracherkennung) {
       return;
     }
     knopf.classList.add('aktiv');
+    if (modus === 'befehl') {
+      anzeige.textContent = 'Ich höre zu. Sag deinen Befehl.';
+    } else if (modus === 'bestaetigung') {
+      anzeige.textContent = 'Sag „Ja“ oder „Nein“.';
+    } else {
+      anzeige.textContent = 'Ich höre auf „Alexa“…';
+    }
   };
   erkennung.onresult = event => {
     for (let i = event.resultIndex; i < event.results.length; i++) {
       if (!event.results[i].isFinal) continue;
       const erkannterText = event.results[i][0].transcript.trim();
 
-      if (modus === 'aktivierungswort' && /\bfrodo\b/i.test(erkannterText)) {
+      if (modus === 'aktivierungswort' && /\balexa\b/i.test(erkannterText)) {
         modus = 'spricht';
         erkennung.stop();
         antworten(begruessung, () => {
@@ -159,14 +407,50 @@ if (!Spracherkennung) {
       }
 
       if (modus === 'befehl') {
+        erkannterBefehl = erkannterText;
         modus = 'spricht';
         erkennung.stop();
-        ausfuehren(erkannterText, () => {
+        antworten('Ich habe verstanden: ' + erkannterBefehl + '. Ist das richtig? Sag Ja oder Nein.', () => {
           if (!assistentAktiv) return;
-          modus = 'aktivierungswort';
-          anzeige.textContent = 'Ich höre wieder auf „Frodo“…';
+          modus = 'bestaetigung';
+          anzeige.textContent = 'Sag „Ja“ oder „Nein“.';
           planeNeustart();
         });
+        break;
+      }
+
+      if (modus === 'bestaetigung') {
+        const bestaetigung = erkannterText.toLocaleLowerCase('de-DE');
+        const verneint = /\b(nein|falsch|stimmt nicht|wiederholen|nochmal)\b/.test(bestaetigung);
+        const bestaetigt = /\b(ja|richtig|genau|korrekt|stimmt)\b/.test(bestaetigung);
+        modus = 'spricht';
+        erkennung.stop();
+
+        if (verneint) {
+          erkannterBefehl = '';
+          antworten('Okay. Bitte wiederhole deinen Befehl.', () => {
+            if (!assistentAktiv) return;
+            modus = 'befehl';
+            anzeige.textContent = 'Ich höre zu. Sag deinen Befehl.';
+            planeNeustart();
+          });
+        } else if (bestaetigt) {
+          const befehl = erkannterBefehl;
+          erkannterBefehl = '';
+          ausfuehren(befehl, () => {
+            if (!assistentAktiv) return;
+            modus = 'aktivierungswort';
+            anzeige.textContent = 'Ich höre wieder auf „Alexa“…';
+            planeNeustart();
+          });
+        } else {
+          antworten('Bitte antworte mit Ja oder Nein.', () => {
+            if (!assistentAktiv) return;
+            modus = 'bestaetigung';
+            anzeige.textContent = 'Sag „Ja“ oder „Nein“.';
+            planeNeustart();
+          });
+        }
         break;
       }
     }
@@ -174,12 +458,18 @@ if (!Spracherkennung) {
   erkennung.onerror = event => {
     if (event.error === 'aborted') return;
     if (event.error === 'no-speech') {
-      anzeige.textContent = modus === 'befehl' ? 'Ich höre zu. Sag deinen Befehl.' : 'Ich höre auf „Frodo“…';
+      if (modus === 'befehl') {
+        anzeige.textContent = 'Ich höre zu. Sag deinen Befehl.';
+      } else if (modus === 'bestaetigung') {
+        anzeige.textContent = 'Sag „Ja“ oder „Nein“.';
+      } else {
+        anzeige.textContent = 'Ich höre auf „Alexa“…';
+      }
       return;
     }
 
     if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
-      anzeige.textContent = 'Mikrofonzugriff verweigert. Erlaube ihn in den Website-Berechtigungen des Browsers.';
+      anzeige.textContent = 'Automatischer Mikrofonstart blockiert. Erlaube den Zugriff oder tippe einmal auf „Alexa aktivieren“.';
     } else if (event.error === 'audio-capture') {
       anzeige.textContent = 'Kein Mikrofon verfügbar. Prüfe in Ubuntu unter Einstellungen → Ton → Eingabe das Headset-Mikrofon.';
     } else if (event.error === 'network') {
@@ -191,9 +481,10 @@ if (!Spracherkennung) {
     }
     assistentAktiv = false;
     modus = 'inaktiv';
+    erkannterBefehl = '';
     knopf.classList.remove('aktiv');
     knopf.setAttribute('aria-pressed', 'false');
-    knopf.textContent = 'Frodo aktivieren';
+    knopf.textContent = 'Alexa aktivieren';
   };
   erkennung.onend = () => {
     erkennungLaeuft = false;
@@ -222,11 +513,14 @@ if (!Spracherkennung) {
       }
       assistentAktiv = false;
       modus = 'inaktiv';
+      erkannterBefehl = '';
       erkennungLaeuft = false;
       knopf.classList.remove('aktiv');
       knopf.setAttribute('aria-pressed', 'false');
-      knopf.textContent = 'Frodo aktivieren';
-      anzeige.textContent = 'Mikrofon konnte nicht gestartet werden. Bitte prüfe die Berechtigung oder nutze die Texteingabe.';
+      knopf.textContent = 'Alexa aktivieren';
+      anzeige.textContent = error.name === 'NotAllowedError' || error.name === 'SecurityError'
+        ? 'Automatischer Mikrofonstart blockiert. Erlaube den Zugriff und tippe einmal auf „Alexa aktivieren“.'
+        : 'Mikrofon konnte nicht gestartet werden. Bitte prüfe die Berechtigung oder nutze die Texteingabe.';
       console.error('Spracherkennung konnte nicht gestartet werden:', error);
     }
   }
@@ -235,13 +529,14 @@ if (!Spracherkennung) {
     if (assistentAktiv) {
       assistentAktiv = false;
       modus = 'inaktiv';
+      erkannterBefehl = '';
       clearTimeout(neustartTimer);
       window.speechSynthesis?.cancel();
       if (erkennungLaeuft) erkennung.stop();
       knopf.classList.remove('aktiv');
       knopf.setAttribute('aria-pressed', 'false');
-      knopf.textContent = 'Frodo aktivieren';
-      anzeige.textContent = 'Frodo ist deaktiviert.';
+      knopf.textContent = 'Alexa aktivieren';
+      anzeige.textContent = 'Alexa ist deaktiviert.';
       return;
     }
 
@@ -249,10 +544,16 @@ if (!Spracherkennung) {
     modus = 'aktivierungswort';
     link.hidden = true;
     knopf.setAttribute('aria-pressed', 'true');
-    knopf.textContent = 'Frodo stoppen';
-    anzeige.textContent = 'Ich höre auf „Frodo“…';
+    knopf.textContent = 'Alexa stoppen';
+    anzeige.textContent = 'Ich höre auf „Alexa“…';
     starteErkennung();
   });
+
+  assistentAktiv = true;
+  modus = 'aktivierungswort';
+  knopf.setAttribute('aria-pressed', 'true');
+  knopf.textContent = 'Alexa stoppen';
+  starteErkennung();
 }
 </script>
 </body>
